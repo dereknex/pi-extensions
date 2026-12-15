@@ -69,7 +69,24 @@ const MAGPIE_QUOTAS = {
 async function runChild() {
 	let fetchCalls = 0;
 	const fetchedUrls = [];
-	if (process.env.PI_MAGPIE_QUOTA_CHILD === "1") {
+	let releaseStaleFetch;
+	const staleFetchGate = new Promise((resolve) => {
+		releaseStaleFetch = resolve;
+	});
+	if (process.env.PI_STALE_CTX_CHILD === "1") {
+		globalThis.fetch = async (input) => {
+			const url = String(input);
+			if (url.includes("/usage")) {
+				await staleFetchGate;
+				return Response.json({
+					rate_limits: [
+						{ limit: 100, remaining: 75, used: 25, window: "daily" },
+					],
+				});
+			}
+			return new Response(null, { status: 404 });
+		};
+	} else if (process.env.PI_MAGPIE_QUOTA_CHILD === "1") {
 		// A magpie gateway: no sub2api usage endpoint, quotas under /v1/magpie/quotas
 		globalThis.fetch = async (input) => {
 			const url = String(input);
@@ -118,6 +135,40 @@ async function runChild() {
 		unregisterProvider: () => undefined,
 	};
 	await loadExtension(pi);
+
+	if (process.env.PI_STALE_CTX_CHILD === "1") {
+		const statuses = [];
+		let stale = false;
+		const staleCtx = new Error(
+			"This extension ctx is stale after session replacement or reload.",
+		);
+		const ctx = {
+			get cwd() {
+				if (stale) throw staleCtx;
+				return process.cwd();
+			},
+			get model() {
+				if (stale) throw staleCtx;
+				return { provider: "test", id: "test-model" };
+			},
+			ui: {
+				setStatus: (_key, value) => {
+					if (stale) throw staleCtx;
+					statuses.push(value);
+				},
+				theme: { fg: (_color, value) => value },
+			},
+		};
+		handlers.model_select({ model: { provider: "test", id: "test-model" } }, ctx);
+		// Let the quota probe start and block on the fetch gate.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		handlers.session_shutdown();
+		stale = true;
+		releaseStaleFetch();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		console.log(JSON.stringify({ statuses: statuses.length }));
+		return;
+	}
 
 	if (process.env.PI_MAGPIE_QUOTA_CHILD === "1") {
 		const statuses = [];
@@ -259,6 +310,7 @@ function runScenario(
 		testUsageStyle,
 		liveLogout = false,
 		usageSwitch = false,
+		staleCtx = false,
 		baseUrl = "https://example.test/v1",
 		inlineApiKey = false,
 		localModels,
@@ -327,6 +379,7 @@ function runScenario(
 				...(printMagpieQuota ? { PI_MAGPIE_QUOTA_CHILD: "1" } : {}),
 				...(liveLogout ? { PI_LIVE_LOGOUT_CHILD: "1" } : {}),
 				...(usageSwitch ? { PI_USAGE_SWITCH_CHILD: "1" } : {}),
+				...(staleCtx ? { PI_STALE_CTX_CHILD: "1" } : {}),
 				...(testUsageStyle ? { PI_TEST_USAGE_STYLE: testUsageStyle } : {}),
 			},
 			encoding: "utf8",
@@ -596,6 +649,12 @@ if (process.env.PI_API_SELECTION_CHILD === "1") {
 			testUsageStyle: "none",
 		});
 		assert.equal(usageNone.stdout, "usage-none-style-passed");
+
+		// A background quota refresh that finishes after session_shutdown (print
+		// mode exit, /new, /reload) must not touch the stale ctx.
+		const staleCtx = runScenario(compiledExtension, { staleCtx: true });
+		assert.equal(staleCtx.stdout, JSON.stringify({ statuses: 1 }));
+		assert.equal(staleCtx.stderr, "");
 
 		const {
 			renderProgressBar,

@@ -1855,6 +1855,12 @@ export default async function (pi: ExtensionAPI) {
 		return state.quotaProbePromise;
 	}
 
+	// 异步刷新可能在 session 关闭（如 `pi -p` 结束或 /new、/reload）之后才完成；
+	// 那时旧的 ctx 已失效，读取会抛 stale ctx 错误。用 epoch 让这些回调在旧
+	// session 上直接放弃更新 UI。
+	let sessionEpoch = 0;
+	const isSessionCurrent = (epoch: number) => epoch === sessionEpoch;
+
 	function refreshProviderInBackground(
 		providerId: string,
 		onQuota?: () => void,
@@ -1864,9 +1870,16 @@ export default async function (pi: ExtensionAPI) {
 		const refresh = info
 			? updateQuota(providerId, info.source, info.apiKey)
 			: ensureQuotaProvider(providerId);
-		void refresh.then((ok) => {
-			if (ok) onQuota?.();
-		});
+		void refresh
+			.then((ok) => {
+				if (ok) onQuota?.();
+			})
+			.catch((e) =>
+				console.error(
+					`[sub2api-quota] background refresh failed for ${providerId}:`,
+					e,
+				),
+			);
 	}
 
 	function updateStatusBar(
@@ -1889,7 +1902,13 @@ export default async function (pi: ExtensionAPI) {
 		);
 	}
 
+	pi.on("session_shutdown", () => {
+		sessionEpoch++;
+	});
+
 	pi.on("session_start", (_event, ctx) => {
+		sessionEpoch++;
+		const epoch = sessionEpoch;
 		const model = ctx.model;
 		if (!model || !lazyProviders.has(model.provider)) return;
 
@@ -1898,12 +1917,14 @@ export default async function (pi: ExtensionAPI) {
 			updateStatusBar(ctx, model.provider);
 		}
 		refreshProviderInBackground(model.provider, () => {
+			if (!isSessionCurrent(epoch)) return;
 			if (ctx.model?.provider !== model.provider) return;
 			updateStatusBar(ctx, model.provider);
 		});
 	});
 
 	pi.on("model_select", (event, ctx) => {
+		const epoch = sessionEpoch;
 		const { model } = event;
 		const providerId = model.provider;
 
@@ -1911,37 +1932,42 @@ export default async function (pi: ExtensionAPI) {
 		if (!lazyProviders.has(providerId)) return;
 
 		refreshProviderInBackground(providerId, () => {
+			if (!isSessionCurrent(epoch)) return;
 			if (ctx.model?.provider !== providerId) return;
 			updateStatusBar(ctx, providerId);
 		});
 	});
 
 	pi.on("turn_end", (_event, ctx) => {
+		const epoch = sessionEpoch;
 		const model = ctx.model;
 		if (!model || !lazyProviders.has(model.provider)) return;
 		void ensureQuotaProvider(model.provider)
 			.then((ok) => {
-				if (!ok) return;
+				if (!ok || !isSessionCurrent(epoch)) return;
 				const info = quotaProviders.get(model.provider);
 				if (!info) return;
 				return updateQuota(model.provider, info.source, info.apiKey).then(
 					() => {
+						if (!isSessionCurrent(epoch)) return;
 						if (ctx.model?.provider !== model.provider) return;
 						updateStatusBar(ctx, model.provider);
 					},
 				);
 			})
-			.catch((e) =>
+			.catch((e) => {
+				if (!isSessionCurrent(epoch)) return;
 				console.error(
 					`[sub2api-quota] background update failed for ${model.provider}:`,
 					e,
-				),
-			);
+				);
+			});
 	});
 
 	pi.registerCommand("quota", {
 		description: "Display detailed billing quota info for the active provider",
 		handler: async (_args, ctx) => {
+			const epoch = sessionEpoch;
 			const model = ctx.model;
 			if (!model) {
 				ctx.ui.notify("No active model selected", "error");
@@ -1958,6 +1984,7 @@ export default async function (pi: ExtensionAPI) {
 
 			ctx.ui.notify("Fetching latest billing info...", "info");
 			const available = await ensureQuotaProvider(providerId);
+			if (!isSessionCurrent(epoch)) return;
 			if (!available || !quotaProviders.has(providerId)) {
 				ctx.ui.notify(
 					`Provider '${providerId}' has no usage endpoint available.`,
@@ -1979,6 +2006,7 @@ export default async function (pi: ExtensionAPI) {
 				{ ...info.source, url: info.source.refreshUrl },
 				info.apiKey,
 			);
+			if (!isSessionCurrent(epoch)) return;
 			if (!success) {
 				ctx.ui.notify("Failed to fetch billing info.", "error");
 				return;
