@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2
+
+### Patch Changes
+
+- c69de76: Stop blocking pi startup on `/models`: register providers from `models.json` or the cached model list first, and fetch uncached remote models in the background instead of awaiting them.
+
 ## 0.8.1
 
 ### Patch Changes
