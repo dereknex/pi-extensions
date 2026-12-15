@@ -69,6 +69,8 @@ const MAGPIE_QUOTAS = {
 async function runChild() {
 	let fetchCalls = 0;
 	const fetchedUrls = [];
+	let backgroundFetchCalls = 0;
+	let releaseBackgroundFetch;
 	let releaseStaleFetch;
 	const staleFetchGate = new Promise((resolve) => {
 		releaseStaleFetch = resolve;
@@ -117,6 +119,25 @@ async function runChild() {
 		};
 	} else if (process.env.PI_REMOTE_MODELS_UNAVAILABLE === "1") {
 		globalThis.fetch = async () => new Response(null, { status: 503 });
+	} else if (process.env.PI_BACKGROUND_MODELS_CHILD === "1") {
+		const backgroundGate = new Promise((resolve) => {
+			releaseBackgroundFetch = resolve;
+		});
+		globalThis.fetch = async (input) => {
+			backgroundFetchCalls++;
+			const url = String(input);
+			if (
+				process.env.PI_BACKGROUND_MODELS_MODE === "remote" &&
+				url.endsWith("/models")
+			) {
+				await backgroundGate;
+				return Response.json({
+					object: "list",
+					data: [{ id: "remote-model", display_name: "Remote" }],
+				});
+			}
+			return new Response(null, { status: 503 });
+		};
 	}
 	const { default: loadExtension } = await import(
 		pathToFileURL(process.env.PI_TEST_EXTENSION).href
@@ -134,6 +155,37 @@ async function runChild() {
 		},
 		unregisterProvider: () => undefined,
 	};
+	if (process.env.PI_BACKGROUND_MODELS_CHILD === "1") {
+		const mode = process.env.PI_BACKGROUND_MODELS_MODE;
+		let timer;
+		const outcome = await Promise.race([
+			loadExtension(pi).then(() => "loaded"),
+			new Promise((resolve) => {
+				timer = setTimeout(() => resolve("blocked"), 500);
+			}),
+		]);
+		clearTimeout(timer);
+		assert.equal(outcome, "loaded", `extension load blocked for ${mode}`);
+		if (mode === "cached") {
+			assert.equal(registrations.length, 1);
+			assert.equal(registrations[0].models[0].id, "cached-model");
+			assert.equal(backgroundFetchCalls, 0);
+			console.log(JSON.stringify({ mode, fetchCalls: backgroundFetchCalls }));
+			return;
+		}
+		assert.equal(registrations.length, 0);
+		assert.equal(backgroundFetchCalls, 1);
+		releaseBackgroundFetch();
+		const deadline = Date.now() + 1000;
+		while (!registrations.length && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		assert.equal(registrations.length, 1);
+		assert.equal(registrations[0].models[0].id, "remote-model");
+		console.log(JSON.stringify({ mode, fetchCalls: backgroundFetchCalls }));
+		return;
+	}
+
 	await loadExtension(pi);
 
 	if (process.env.PI_STALE_CTX_CHILD === "1") {
@@ -318,6 +370,7 @@ function runScenario(
 		printRegistration = false,
 		printMagpieModels = false,
 		printMagpieQuota = false,
+		backgroundModels,
 	} = {},
 ) {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sub2api-home-"));
@@ -377,6 +430,12 @@ function runScenario(
 				...(printRegistration ? { PI_TEST_PRINT_REGISTRATION: "1" } : {}),
 				...(printMagpieModels ? { PI_MAGPIE_MODELS_CHILD: "1" } : {}),
 				...(printMagpieQuota ? { PI_MAGPIE_QUOTA_CHILD: "1" } : {}),
+				...(backgroundModels
+					? {
+							PI_BACKGROUND_MODELS_CHILD: "1",
+							PI_BACKGROUND_MODELS_MODE: backgroundModels,
+						}
+					: {}),
 				...(liveLogout ? { PI_LIVE_LOGOUT_CHILD: "1" } : {}),
 				...(usageSwitch ? { PI_USAGE_SWITCH_CHILD: "1" } : {}),
 				...(staleCtx ? { PI_STALE_CTX_CHILD: "1" } : {}),
@@ -597,6 +656,22 @@ if (process.env.PI_API_SELECTION_CHILD === "1") {
 		});
 		assert.equal(unavailableModels.stdout, "");
 		assert.equal(unavailableModels.stderr, "");
+
+		// Startup never awaits /models: cached models register immediately without a fetch,
+		// and an uncached provider loads its remote list in the background.
+		const cachedStartup = runScenario(compiledExtension, {
+			includeModels: false,
+			modelsCache: { test: [{ id: "cached-model" }] },
+			backgroundModels: "cached",
+		});
+		assert.equal(JSON.parse(cachedStartup.stdout).fetchCalls, 0);
+		assert.equal(cachedStartup.stderr, "");
+		const remoteStartup = runScenario(compiledExtension, {
+			includeModels: false,
+			backgroundModels: "remote",
+		});
+		assert.equal(JSON.parse(remoteStartup.stdout).fetchCalls, 1);
+		assert.equal(remoteStartup.stderr, "");
 		const afterLogout = runScenario(compiledExtension, {
 			auth: { other: { type: "api-key", key: "other-key" } },
 			includeModels: true,

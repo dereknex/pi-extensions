@@ -1772,8 +1772,6 @@ export default async function (pi: ExtensionAPI) {
 	}
 
 	if (modelsConfig.providers) {
-		const eagerModelLoads: Promise<void>[] = [];
-
 		for (const [providerId, providerVal] of Object.entries(
 			modelsConfig.providers,
 		)) {
@@ -1796,13 +1794,18 @@ export default async function (pi: ExtensionAPI) {
 				};
 				lazyProviders.set(providerId, state);
 
-				// 启动期优先用本地 models.json 注册；无本地模型时同步拉取 /models，
-				// 否则 pi 在扩展加载完成前无法匹配 provider/model 模式（如 s2a/gpt-5.5）。
-				const registered = registerProviderModels(pi, providerId, state);
+				// 启动期先用本地 models.json / 上次缓存注册，避免等待网络；
+				// 两者都没有时后台拉取 /models，拉到后再补注册。
+				const registered = registerProviderModels(
+					pi,
+					providerId,
+					state,
+					state.cachedModels,
+				);
 				if (registered) {
 					state.modelsLoaded = true;
 				} else {
-					eagerModelLoads.push(loadRemoteModels(providerId));
+					void loadRemoteModels(providerId);
 				}
 			} catch (e) {
 				console.error(
@@ -1810,10 +1813,6 @@ export default async function (pi: ExtensionAPI) {
 					e,
 				);
 			}
-		}
-
-		if (eagerModelLoads.length) {
-			await Promise.all(eagerModelLoads);
 		}
 	}
 
